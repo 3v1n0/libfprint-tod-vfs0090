@@ -752,6 +752,14 @@ tls_decrypt (FpDevice *dev,
   g_return_val_if_fail (buffer_size > 0, FALSE);
   g_assert (vdev->key_block);
 
+  /* Header (5) + IV (0x10) + whole AES blocks holding at least the HMAC (0x20) and the
+   * padding length byte; anything else would make out_len negative or misaligned */
+  if (out_len < 0x20 + 1 || out_len % 0x10 != 0)
+    {
+      fp_err ("Invalid encrypted record size %d", buffer_size);
+      return FALSE;
+    }
+
   buffer += 5;
   *output_len = 0;
 
@@ -779,7 +787,19 @@ tls_decrypt (FpDevice *dev,
       return FALSE;
     }
 
-  *output_len = tlen1 + tlen2 - 0x20 - (output_buffer[out_len - 1] + 1);
+  {
+    /* The padding length is decrypted data: it must leave room for the HMAC */
+    int padding = output_buffer[out_len - 1] + 1;
+    int len = tlen1 + tlen2 - 0x20 - padding;
+
+    if (tlen1 + tlen2 != out_len || len < 0)
+      {
+        fp_err ("Invalid padding in decrypted record");
+        return FALSE;
+      }
+
+    *output_len = len;
+  }
 
   return TRUE;
 }
@@ -1799,7 +1819,15 @@ handle_db_match_reply (FpiDeviceVfs0090 *vdev, FpiMatchResult result)
                                         NULL, NULL);
           }
 
-        g_assert_true (vdev->buffer_length == sizeof (VfsDbIdentifyInterrupt));
+        if (vdev->buffer_length != sizeof (VfsDbIdentifyInterrupt))
+          {
+            vdev->action_error =
+              fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                        "Unexpected DB identify reply size %d",
+                                        vdev->buffer_length);
+            return;
+          }
+
         identification = ((VfsDbIdentifyInterrupt *) (vdev->buffer));
 
         fpi_device_get_enroll_data (dev, &print);
@@ -1836,7 +1864,14 @@ handle_db_match_reply (FpiDeviceVfs0090 *vdev, FpiMatchResult result)
         g_object_get (print, "fpi-data", &data, NULL);
         g_variant_get (data, "(u&s)", &finger_id, &user_id);
 
-        g_assert_true (vdev->buffer_length > 3);
+        if (vdev->buffer_length <= 3)
+          {
+            vdev->match_result = FPI_MATCH_ERROR;
+            fpi_device_verify_report (dev, FPI_MATCH_ERROR, NULL,
+                                      fpi_device_retry_new_msg (FP_DEVICE_RETRY_GENERAL,
+                                                                "Unexpected reply, please retry"));
+            return;
+          }
         matched_finger_id = vdev->buffer[2];
 
         if (matched_finger_id != finger_id)
@@ -1894,7 +1929,14 @@ handle_db_match_reply (FpiDeviceVfs0090 *vdev, FpiMatchResult result)
             return;
           }
 
-        g_assert_true (vdev->buffer_length > 3);
+        if (vdev->buffer_length <= 3)
+          {
+            vdev->match_result = FPI_MATCH_ERROR;
+            fpi_device_identify_report (dev, NULL, NULL,
+                                        fpi_device_retry_new_msg (FP_DEVICE_RETRY_GENERAL,
+                                                                  "Unexpected reply, please retry"));
+            return;
+          }
         matched_finger_id = vdev->buffer[2];
 
         for (i = 0; i < templates->len; i++)
@@ -2284,6 +2326,15 @@ finger_image_download_read_callback (FpiUsbTransfer *transfer, FpDevice *dev,
     {
       Vfs0090ImageReply *img_reply = (Vfs0090ImageReply *) vdev->buffer;
 
+      if (vdev->buffer_length < (int) G_STRUCT_OFFSET (Vfs0090ImageReply, image.image_data) ||
+          img_reply->data_size < G_STRUCT_OFFSET (Vfs0090ImageReply, image))
+        {
+          fpi_ssm_mark_failed (ssm,
+                               fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                                         "Image reply too short"));
+          return;
+        }
+
       image_data = img_reply->image.image_data;
       data_size = img_reply->data_size - G_STRUCT_OFFSET (Vfs0090ImageReply, image);
 
@@ -2309,6 +2360,14 @@ finger_image_download_read_callback (FpiUsbTransfer *transfer, FpDevice *dev,
   else
     {
       Vfs0090ImageChunk *img_chunk = (Vfs0090ImageChunk *) vdev->buffer;
+
+      if (vdev->buffer_length < (int) G_STRUCT_OFFSET (Vfs0090ImageChunk, image_data))
+        {
+          fpi_ssm_mark_failed (ssm,
+                               fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                                         "Image chunk too short"));
+          return;
+        }
 
       image_data = img_chunk->image_data;
       data_size = img_chunk->data_size;

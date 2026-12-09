@@ -399,7 +399,11 @@ async_read_encrypted_callback (FpiUsbTransfer *transfer, FpDevice *dev,
   g_autofree VfsAsyncUsbEncryptedOperationData *enc_op = data;
   FpiDeviceVfs0090 *vdev = FPI_DEVICE_VFS0090 (dev);
 
+  #if GLIB_CHECK_VERSION (2, 68, 0)
+  enc_op->encrypted_data = g_memdup2 (vdev->buffer, vdev->buffer_length);
+#else
   enc_op->encrypted_data = g_memdup (vdev->buffer, vdev->buffer_length);
+#endif
   enc_op->encrypted_data_size = vdev->buffer_length;
 
   if (!error &&
@@ -1654,7 +1658,7 @@ restart_scan_or_deactivate (FpiDeviceVfs0090 *vdev)
 static gboolean
 vfs_device_supports_capture (FpDevice *dev)
 {
-  if (!fp_device_supports_capture (dev))
+  if (!fp_device_has_feature (dev, FP_DEVICE_FEATURE_CAPTURE))
     return FALSE;
 
   return fpi_device_get_driver_data (dev) == FPI_DEVICE_ACTION_CAPTURE;
